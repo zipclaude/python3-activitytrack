@@ -1,3 +1,10 @@
+python-activitytrack (1.0.0~rc-3-1) unstable; urgency=medium
+
+  * RELEASE CANDIDATE 3 of 1.0 (tag v1.0.0-rc-3), released together with
+    ActivityTrack Web 1.0.0-rc-3: no change here but the documentation.
+
+ -- ActivityTrack contributors <noreply@activitytrack.invalid>  Thu, 24 Dec 2026 20:46:04 +0000
+
 python-activitytrack (1.0.0~rc-2-1) unstable; urgency=medium
 
   * RELEASE CANDIDATE 2 of 1.0 (tag v1.0.0-rc-2), released together with the

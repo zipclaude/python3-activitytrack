@@ -776,6 +776,31 @@ class FutureAndNoticesTest(unittest.TestCase):
                          [(at(10, 20), at(10, 35)), (at(10, 35), None)])
         self.assertEqual(self.work.notices[-1], ("end_moved", a))
 
+    def test_a_segment_already_begun_is_never_removed(self):
+        # activitytrack/activitytrack#199: a start on the very start of a segment that ends ahead
+        w = self.work
+        a = self.start(start_ms=at(10))
+        self.now = at(10, 10)
+        w.stop(a)
+        done = w.segments(a)[-1]["uid"]
+        w.edit_segment(done, at(10), at(11), WORK)
+        self.start(start_ms=at(10))
+        self.assertEqual((at(10), at(10, 10)), (self.store.get("segment", done)["startUtcMs"],
+                                                self.store.get("segment", done)["endUtcMs"]))
+        self.assertIn(("end_moved", a), w.notices)
+
+    def test_reopened_on_the_start_of_its_own_segment_that_ends_ahead(self):
+        w = self.work
+        a = self.start(start_ms=at(10))
+        self.now = at(10, 10)
+        w.stop(a)
+        w.edit_segment(w.segments(a)[-1]["uid"], at(10), at(11), WORK)
+        with self.assertRaises(WorkError):
+            w.reopen(a, WORK, at=at(10), exact=True)
+        w.reopen(a, WORK, at=at(10))
+        self.assertEqual([(at(10), at(10, 10)), (at(10, 10), None)],
+                         [(s["startUtcMs"], s.get("endUtcMs")) for s in w.segments(a)])
+
     def test_a_segment_wholly_ahead_goes_with_a_notice(self):
         # #179 R4: the declared return trip, and a start at or before it
         w = self.work

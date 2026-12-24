@@ -464,10 +464,10 @@ class Work:
     def _trim_future_ends(self, when, now):
         """
         An activity starts (or resumes, or reopens) before the end in the future of an earlier one: that
-        end moves back to the start, with a notice (§4.1). A segment that lies wholly ahead and that the
-        start comes at or before (a declared return trip) goes instead of being cut to nothing, with a
-        notice of its own (activitytrack/activitytrack#179). Absences are in the future by nature and are
-        left alone.
+        end moves back to the start, with a notice (§4.1). A segment not begun yet that the start comes at
+        or before (a declared return trip) goes instead, with a notice of its own
+        (activitytrack/activitytrack#179); one already begun never does, as in the app's FutureClose.
+        Absences are in the future by nature and are left alone.
         """
         live = {e["uid"] for e in self.entries()}
         for s in self.store.all("segment"):
@@ -476,14 +476,14 @@ class Work:
                     or s.get("kind") == ABSENCE or model.is_planned(s)):
                 continue
             start = s.get("startUtcMs") or 0
-            # at its start (cut there it would be nothing), or before it when it has not begun yet
-            if when == start or (when < start and start > now):
+            if start >= now and when <= start:
                 self.store.delete("segment", s["uid"], now)
                 self.notices.append(("return_removed" if s.get("kind") == TRAVEL else "segment_removed",
                                      s["entryUid"]))
-            # only a real overlap: a segment that started (in the past) after [when] keeps its end
+            # only a real overlap: a segment that started (in the past) after [when] keeps its end; one begun
+            # at [when] itself (a rounded start) ends now, or the work done would be cut to nothing
             elif start <= when:
-                self.store.write("segment", s["uid"], {"endUtcMs": when}, now)
+                self.store.write("segment", s["uid"], {"endUtcMs": now if when == start else when}, now)
                 self.notices.append(("end_moved", s["entryUid"]))
 
     # ---- commands ----
@@ -531,6 +531,13 @@ class Work:
             else:
                 self.store.write("segment", seg["uid"], {"endUtcMs": max(when, seg["startUtcMs"])}, now)
         if open_kind is not None:
+            if when < now and any(s.get("startUtcMs") == when and (s.get("endUtcMs") or 0) > now
+                                  for s in model.real(self.segments(uid))):
+                # on the start of its own segment that ends ahead: that work stays; typed it is refused (as the
+                # app does), rounded this begins now
+                if at is not None and exact:
+                    raise WorkError("before_segment")
+                when = now
             if others:
                 self._trim_future_ends(when, now)
             self._segment(uid, open_kind, when, source=source)

@@ -178,13 +178,21 @@ def parse_minute(text):
 
 
 def parse_when(text, today=None):
-    """"9:30" (today) or "3/11 9:30" or "2026-11-03 9:30 pm" → epoch ms."""
+    """
+    "9:30" (today) or "3/11 9:30" or "2026-11-03 9:30 pm" → epoch ms. A time alone more than 12 hours ahead is
+    the one just passed: "23:50" typed at 0:10 is yesterday's (a stop may lie ahead, §4.1: it would close
+    the activity a day later).
+    """
     parts = (text or "").split() or [""]  # blank: parse_minute says so
     if len(parts) > 1 and parts[-1].lower().strip(".") in ("am", "pm", "a", "p"):
         parts[-2:] = [" ".join(parts[-2:])]
-    day = parse_day(parts[0], today) if len(parts) == 2 else (today or date.today())
+    now = datetime.now()
+    day = parse_day(parts[0], today) if len(parts) == 2 else (today or now.date())
     minute = parse_minute(parts[-1])
-    moment = datetime.combine(day, time(minute // 60, minute % 60)).astimezone()
+    at = datetime.combine(day, time(minute // 60, minute % 60))
+    if len(parts) == 1 and today is None and at - now > timedelta(hours=12):
+        at -= timedelta(days=1)
+    moment = at.astimezone()
     return int(moment.timestamp() * 1000)
 
 

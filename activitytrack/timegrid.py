@@ -43,9 +43,14 @@ def shift(first, hours):
 def busy_minutes(segments, day, tz, now_ms, skip=None):
     """
     The minutes of a day covered by the segments (a running one until now),
-    clipped to the day and merged: the cells shown hatched. skip: the uid
-    of the segment being changed.
+    clipped to the day and merged: the cells shown hatched. Minutes of the
+    clock, as the cells, also on the days it changes. skip: the uid of the
+    segment being changed.
     """
+    def minute(ms):
+        t = datetime.fromtimestamp(ms / 1000, tz)
+        return t.hour * 60 + t.minute + (t.second > 0 or t.microsecond > 0), t.hour * 60 + t.minute
+
     start = datetime.combine(day, datetime.min.time(), tzinfo=tz)
     day_start, day_end = int(start.timestamp() * 1000), int((start + timedelta(days=1)).timestamp() * 1000)
     parts = []
@@ -54,7 +59,9 @@ def busy_minutes(segments, day, tz, now_ms, skip=None):
             continue
         a, b = max(s["startUtcMs"], day_start), min(s.get("endUtcMs") or now_ms, day_end)
         if b > a:
-            parts.append(((a - day_start) // 60_000, -(-(b - day_start) // 60_000)))
+            first, last = minute(a)[1], minute(b)[0] if b < day_end else 1440
+            # across the hour the clock repeats the end may read before the start
+            parts.append((min(first, last), max(first, last)))
     out = []
     for a, b in sorted(parts):
         if out and a <= out[-1][1]:

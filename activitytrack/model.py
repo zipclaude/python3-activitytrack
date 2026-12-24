@@ -312,6 +312,10 @@ def priority_of_legacy(value):
 
 # ---- absences (§3.1) ----
 
+# the last minute of a whole-day absence without a schedule (the app's AbsencePlanner.WHOLE_DAY_END_MIN)
+WHOLE_DAY_END_MIN = 1439
+
+
 def _merged(windows):
     """The non-empty (start, end) windows in order, those that overlap or touch merged (as the app's AbsencePlanner)."""
     out = []
@@ -355,19 +359,22 @@ def absence_segments(first, last, tz, schedule, lunch, days_off=frozenset(), sta
     [(start ms, end ms)] of an absence from [first] to [last]: one segment a day with a start and an
     end time, else one per working window of the day; either way the days off and the days without a
     schedule are skipped (owner, 2026-11-11: with times too; a schedule that is empty altogether
-    skips nothing but the days off), except a single day with times, taken as chosen (a permesso on
-    a Saturday), as the app's AbsencePlanner and the server.
+    skips nothing but the days off, and without times takes the whole day, 0:00-23:59), except a single
+    day with times, taken as chosen (a permesso on a Saturday), as the app's AbsencePlanner
+    (planOrWholeDays). A window in the hour skipped by the clocks is empty, or inverted: it goes.
     """
     out = []
     single = first == last
+    scheduled = any(s < e for _d, s, e in schedule)
     for day in absence_days(first, last):
         if start_min is not None and end_min is not None:
-            if not single and (day in days_off or (schedule and not working_windows(day, schedule, ()))):
+            if not single and (day in days_off or (scheduled and not working_windows(day, schedule, ()))):
                 continue
             windows = [(start_min, end_min)]
         elif day in days_off:
             continue
         else:
-            windows = working_windows(day, schedule, lunch)
-        out += [(to_ms(at_minute(day, s, tz)), to_ms(at_minute(day, e, tz))) for s, e in windows]
+            windows = working_windows(day, schedule, lunch) if scheduled else [(0, WHOLE_DAY_END_MIN)]
+        spans = [(to_ms(at_minute(day, s, tz)), to_ms(at_minute(day, e, tz))) for s, e in windows]
+        out += [(a, b) for a, b in spans if a < b]
     return out

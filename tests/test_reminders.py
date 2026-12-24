@@ -125,6 +125,35 @@ class SourcesTest(unittest.TestCase):
         self.assertEqual(self.src.entries(ROME), [])
         self.assertEqual(self.src.state()["confirm"], {})
 
+    def due(self, h, m=0, s=0):
+        """The reminders of that moment, given."""
+        now = at(MON, h, m).replace(second=s)
+        out = Planner(dict(DEFAULTS), [], [], ROME).due(self.src.entries(ROME), [], now)
+        for r in out:
+            self.src.reminded(r, int(now.timestamp() * 1000))
+        return [r.kind for r in out]
+
+    def test_the_planned_end_is_asked_once(self):
+        """activitytrack/activitytrack#199, D8: it came back at every look, once a second."""
+        uid = self.work.start(StartRequest(client="c", activity="x", end_ms=self.now + 20 * 60_000))
+        self.assertEqual(self.due(9, 19), [])
+        self.assertEqual(self.due(9, 20), [PLANNED_END])
+        self.assertEqual(self.due(9, 20, 1), [])
+        self.store.write("entry", uid, {"plannedEndUtcMs": self.now + 25 * 60_000}, self.now)
+        self.assertEqual(self.due(9, 25), [PLANNED_END])
+        self.assertEqual(self.due(9, 26), [])
+        self.work.stop(uid)
+        self.src.entries(ROME)
+        self.assertEqual(self.src.state().get("planned_end"), {})
+
+    def test_the_confirmations_slept_over_come_once(self):
+        self.work.start(StartRequest(client="c", activity="x"))
+        # every 30 minutes; the PC slept until 10:35
+        self.assertEqual(self.due(10, 35), [CONFIRM])
+        self.assertEqual(self.due(10, 35, 1), [])
+        self.assertEqual(self.src.entries(ROME)[0][4], 3)
+        self.assertEqual(self.due(11), [CONFIRM])
+
     def test_planned_todos_and_handled_days(self):
         t = self.work.save_todo(None, "Call", plan_date=MON, plan_min=15 * 60, duration_min=30)
         self.work.save_todo(None, "Whole day", plan_date=MON)

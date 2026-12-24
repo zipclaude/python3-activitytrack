@@ -12,7 +12,7 @@ earliest later one arms the timer.
 - day start: "Nessuna attività oggi", the first working interval + delay, on
   working days not off nor handled (an activity started, an absence);
 - planned: a planned TODO activity, its start - lead, once per planned start;
-- planned end: the end chosen when starting, while the activity runs.
+- planned end: the end chosen when starting, while the activity runs, once per planned end.
 
 The last confirmation and the unanswered count stay on this PC, as on the
 phone (they do not travel): a new segment starts them again.
@@ -190,13 +190,21 @@ class Sources:
                 confirms[e["uid"]] = c
                 changed = True
             c = c or {}
+            planned_end = e.get("plannedEndUtcMs")
+            if st.get("planned_end", {}).get(e["uid"]) == planned_end:
+                # asked already: once for each planned end
+                planned_end = None
             out.append((e["uid"], e.get("status"), seg.get("kind") if seg else None, self._dt(c.get("at"), tz),
                         c.get("unanswered", 0),
-                        self._dt(e.get("plannedEndUtcMs"), tz)))
+                        self._dt(planned_end, tz)))
         # the activities no longer running leave no state behind
         running = {e["uid"] for e in self.work.running()}
         for uid in [u for u in confirms if u not in running]:
             del confirms[uid]
+            changed = True
+        asked = st.get("planned_end", {})
+        for uid in [u for u in asked if u not in running]:
+            del asked[uid]
             changed = True
         if changed:
             st["confirm"] = confirms
@@ -258,7 +266,10 @@ class Sources:
         if r.kind == CONFIRM:
             c = st.setdefault("confirm", {}).get(r.key)
             if c is not None:
-                c["unanswered"] = c.get("unanswered", 0) + 1
+                unanswered = c.get("unanswered", 0) + 1
+                # the PC slept over some of them: they count, one notification is enough
+                every = (model.to_ms(r.at) - c["at"]) // unanswered
+                c["unanswered"] = max(unanswered, (now_ms - c["at"]) // every if every > 0 else 0)
         elif r.kind == PAUSE_KIND:
             # the next pause reminder counts from now
             c = st.setdefault("confirm", {}).get(r.key)
@@ -268,6 +279,8 @@ class Sources:
             plan = plan_bounds(self.store.get("entry", r.key) or {}, r.at.tzinfo)
             if plan:
                 st.setdefault("planned", {})[r.key] = int(plan[0].timestamp() * 1000)
+        elif r.kind == PLANNED_END:
+            st.setdefault("planned_end", {})[r.key] = (self.store.get("entry", r.key) or {}).get("plannedEndUtcMs")
         elif r.kind == DAY_START:
             st["day_start"] = r.key
         self.save(st)

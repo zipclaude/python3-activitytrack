@@ -4,7 +4,7 @@ What changes in behaviour, compatibility and features, release by release. Bug f
 listed one by one (read `git log` or the issues); security fixes are, under "Security", with
 their issue.
 
-## 1.0.0 (pre-release: alfa-1, alfa-2, beta-1, beta-2, beta-3, rc-1)
+## 1.0.0 (pre-release: alfa-1, alfa-2, beta-1, beta-2, beta-3, rc-1, rc-2)
 
 The 1.0.0 release is in pre-release. This list is cumulative: it grows with each pre-release
 and is final at the release.
@@ -75,6 +75,12 @@ and is final at the release.
   `texts.MODES` says "In trasferta" for travel, as the app's notification does.
 - `Work.segments` reads the segments once and again only when the store has changed: the lists of
   a few hundred activities no longer read the whole table for every row.
+- Sync: only what differs from the server is sent; a change refused does not stop the others; after a restore of
+  the server's database this copy is compared and sent again; unpaired and paired again with the same server and
+  user it keeps its data and the changes not sent.
+- Sync: two devices at work on the same activity are put together (a closing wins, the activity is to check); a
+  to-do given to someone else after it was started here stays as a new activity of this user.
+- A start never deletes a segment already begun: it ends now.
 
 Various bug fixes.
 

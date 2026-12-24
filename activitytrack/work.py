@@ -39,6 +39,16 @@ MAX_DURATION_MIN = 24 * 60
 _START, _SWITCH = "START", "SWITCH"
 
 
+class _Same:
+    """The default of a detail that may be left out when changing a record: as it is now."""
+
+    def __repr__(self):
+        return "SAME"
+
+
+SAME = _Same()
+
+
 class WorkError(Exception):
     """A command the rules refuse; [code] names why (the interface words it)."""
 
@@ -145,6 +155,9 @@ class StartRequest:
     end_ms: int | None = None
     # what to do with the activities running: {uid: STOP or SUSPEND}; absent = left running
     others: dict = field(default_factory=dict)
+    # the TODO activity as the form that asks showed it: what is still as there was not changed by the user,
+    # and is left as it is now
+    shown: dict | None = None
 
 
 class Work:
@@ -275,7 +288,8 @@ class Work:
                                            (r.get("name") or r.get("text") or "").lower()))
 
     def name(self, type_, uid):
-        r = self.store.get(type_, uid) if uid else None
+        """The name of a record, also of a company, client or role deleted elsewhere (Store.last_known)."""
+        r = self.store.last_known(type_, uid) if uid else None
         return (r.get("name") or r.get("text") or "") if r else ""
 
     def label(self, e):
@@ -297,8 +311,11 @@ class Work:
         value = value.strip()
         if not value:
             return None
-        if self.store.get(type_, value) is not None:
+        if self.store.last_known(type_, value) is not None:
             return value
+        if _UUID.match(value):
+            # the uid of a record that is no longer here, never a name to create one with
+            raise WorkError("not_found", value)
         key = value.casefold()
         found = [r for r in self.store.all(type_) if (r.get("name") or "").strip().casefold() == key]
         if type_ == "client" and company is not None:
@@ -318,6 +335,10 @@ class Work:
     # ---- writing ----
 
     def _touch(self, uid, fields, at=None):
+        """Changes the activity; nothing at all when [fields] are as they were (Store.write sends only what changes)."""
+        old = self.store.get("entry", uid)
+        if old is not None and all(old.get(k) == v for k, v in fields.items()):
+            return
         fields = dict(fields, updatedUtcMs=at or self.clock())
         self.store.write("entry", uid, fields, self.clock())
 
@@ -350,7 +371,7 @@ class Work:
     def _client_company(self, company, client):
         """(company uid, client uid) once the client's company agrees with the company."""
         if client is not None:
-            client_company = self.store.get("client", client).get("companyUid")
+            client_company = (self.store.last_known("client", client) or {}).get("companyUid")
             if company is not None and client_company is not None and client_company != company:
                 raise WorkError("client_company_mismatch")
             company = client_company or company
@@ -482,7 +503,8 @@ class Work:
                 self.suspend(e["uid"], at=when)
 
     def _step(self, uid, cmd, at=None, exact=False, source=TRACKED, others=True):
-        """One command of the state machine; (the status after it, the instant). [others]: suspend them (below)."""
+        """One command of the state machine; (the status after it, the instant). [others]: it may touch the other
+        activities, suspend them or move a future end back; not for one already over when it is recorded."""
         e = self._live(uid)
         if e.get("kind") == ABSENCE:
             raise WorkError("illegal", f"{cmd} in an absence")
@@ -509,7 +531,8 @@ class Work:
             else:
                 self.store.write("segment", seg["uid"], {"endUtcMs": max(when, seg["startUtcMs"])}, now)
         if open_kind is not None:
-            self._trim_future_ends(when, now)
+            if others:
+                self._trim_future_ends(when, now)
             self._segment(uid, open_kind, when, source=source)
         fields = {"status": status, "mode": mode}
         if status == CLOSED:
@@ -566,9 +589,12 @@ class Work:
                              "notes": bool(req.notes.strip()), "tags": bool(req.tags)})
         tags = self._tags(req.tags)
         when = start if start is not None else self._new_instant(now, req.mode)
-        # an activity already over when it is recorded does not interrupt what is running now
-        if req.end_ms is None or req.end_ms > now:
+        # an activity already over when it is recorded does not interrupt what is running now, nor moves an
+        # end or a return trip that lies ahead
+        past = req.end_ms is not None and req.end_ms <= now
+        if not past:
             self._make_room(req.others, when)
+            self._trim_future_ends(when, now)
         uid = new_uid()
         self.store.write("entry", uid, {
             "kind": ACTIVITY, "status": RUNNING, "mode": req.mode, "zoneId": self.zone,
@@ -578,9 +604,8 @@ class Work:
             "plannedEndUtcMs": req.end_ms if req.end_ms is not None and req.end_ms > now else None,
             "createdUtcMs": now, "updatedUtcMs": now,
         }, now)
-        self._trim_future_ends(when, now)
         self._segment(uid, req.mode, when, source=MANUAL if start is not None else TRACKED)
-        if req.end_ms is not None and req.end_ms <= now:
+        if past:
             self._step(uid, STOP, at=req.end_ms, exact=True)
         return uid
 
@@ -593,15 +618,20 @@ class Work:
         if req.start_ms is not None and req.start_ms > now:
             raise WorkError("future_time")
         f = {}
-        company = self.resolve("company", req.company) if req.company else e.get("companyUid")
-        client = self.resolve("client", req.client, company) if req.client else e.get("clientUid")
+        company = self.resolve("company", req.company) if req.company else None
+        client = self.resolve("client", req.client, company or e.get("companyUid")) if req.client else None
+        if req.shown and (company or req.shown.get("companyUid"), client) == (
+                req.shown.get("companyUid"), req.shown.get("clientUid")):
+            company = client = None
+        company, client = company or e.get("companyUid"), client or e.get("clientUid")
         if client is None and req.mode != TRAVEL:
             raise WorkError("client_required")
         f["companyUid"], f["clientUid"] = self._client_company(company, client)
         if req.role:
             f["roleUid"] = self.resolve("role", req.role)
+        shown = req.shown or {}
         for key, value in (("activity", req.activity), ("locality", req.locality), ("notes", req.notes)):
-            if value.strip():
+            if value.strip() and value.strip() != (shown.get(key) or "").strip():
                 f[key] = value.strip()
         if req.tags:
             f["tags"] = self._tags(req.tags)
@@ -844,7 +874,8 @@ class Work:
             comp = f.get("companyUid", e.get("companyUid"))
             f["clientUid"] = self.resolve("client", client, comp)
             if f["clientUid"]:
-                f["companyUid"] = self.store.get("client", f["clientUid"]).get("companyUid") or comp
+                known = self.store.last_known("client", f["clientUid"]) or {}
+                f["companyUid"] = known.get("companyUid") or comp
         if role is not None:
             f["roleUid"] = self.resolve("role", role)
         if locality is not None:
@@ -859,18 +890,31 @@ class Work:
     # ---- TODO activities: plan, due date, priority ----
 
     @atomic
-    def save_todo(self, uid, activity, *, company=None, client=None, role=None, notes="", locality="", tags=(),
-                  due_date=None, due_min=None, plan_date=None, plan_min=None, duration_min=None, priority=0,
-                  planned=None, refs=None):
+    def save_todo(self, uid, activity=SAME, *, company=SAME, client=SAME, role=SAME, notes=SAME, locality=SAME,
+                  tags=SAME, due_date=SAME, due_min=None, plan_date=SAME, plan_min=None, duration_min=None,
+                  priority=SAME, planned=None, refs=None):
         """
-        Creates ([uid] None) or changes a TODO activity; returns its uid. [planned]: [(start ms, end ms,
-        kind)] planned segments, replacing the ones it has (None leaves them). company, client and role
-        are a record's uid or a name typed freely, as for the activities. [refs]: one external reference a
-        line (the `externalRef` records, replaced; None leaves them).
+        Creates ([uid] None) or changes a TODO activity; returns its uid. A detail left out stays as it is
+        (empty in a new one); due_min goes with due_date, plan_min and duration_min with plan_date. [planned]:
+        [(start ms, end ms, kind)] planned segments, replacing the ones it has (None leaves them). company,
+        client and role are a record's uid or a name typed freely, as for the activities. [refs]: one external
+        reference a line (the `externalRef` records, replaced; None leaves them).
         """
-        activity = (activity or "").strip()
-        if not activity:
-            raise WorkError("title_required")
+        existing = self._live(uid) if uid else None
+        if existing is not None and (existing.get("status") != TODO or existing.get("kind") == ABSENCE):
+            raise WorkError("illegal", "save_todo")
+        old = existing or {}
+        if activity is not SAME or existing is None:
+            activity = "" if activity is SAME else (activity or "").strip()
+            if not activity:
+                raise WorkError("title_required")
+        if due_date is SAME:
+            due_date, due_min = model.day_of(old.get("dueDate")), old.get("dueTimeMin")
+        if plan_date is SAME:
+            if (plan_min, duration_min) != (None, None):
+                raise WorkError("plan_day_required")
+            plan_date = model.day_of(old.get("planDate"))
+            plan_min, duration_min = old.get("planStartMin"), old.get("durationMin")
         if plan_date is None and plan_min is not None:
             raise WorkError("plan_day_required")
         if duration_min is not None and plan_min is None:
@@ -879,30 +923,39 @@ class Work:
             raise WorkError("invalid_time")
         if duration_min is not None and not 1 <= duration_min <= MAX_DURATION_MIN:
             raise WorkError("invalid_range")
-        priority = priority or 0
+        priority = (old.get("priority") if priority is SAME else priority) or 0
         if priority not in model.PRIORITIES:
             raise WorkError("invalid_priority")
-        existing = self._live(uid) if uid else None
-        if existing is not None and (existing.get("status") != TODO or existing.get("kind") == ABSENCE):
-            raise WorkError("illegal", "save_todo")
         if plan_date is not None and not self.policy.feature("planning"):
             if existing is None or existing.get("planDate") != plan_date.isoformat():
                 raise WorkError("feature", "planning")
-        company_uid = self.resolve("company", company)
-        client_uid = self.resolve("client", client, company_uid)
-        company_uid, client_uid = self._client_company(company_uid, client_uid)
+        company_uid, client_uid = old.get("companyUid"), old.get("clientUid")
+        if company is not SAME or client is not SAME:
+            company_uid = company_uid if company is SAME else self.resolve("company", company)
+            client_uid = client_uid if client is SAME else self.resolve("client", client, company_uid)
+            if company is SAME and client_uid is not None:
+                # the client brings its own company
+                company_uid = (self.store.last_known("client", client_uid) or {}).get("companyUid") or company_uid
+            company_uid, client_uid = self._client_company(company_uid, client_uid)
         self.check_required({"todoPriority": priority > 0, "todoDue": due_date is not None,
                              "todoPlan": plan_date is not None})
         now = self.clock()
         fields = {
-            "activity": activity, "companyUid": company_uid, "clientUid": client_uid,
-            "roleUid": self.resolve("role", role), "notes": notes.strip() or None,
-            "locality": (locality or "").strip() or None, "tags": self._tags(tags),
+            "companyUid": company_uid, "clientUid": client_uid,
             "dueDate": due_date.isoformat() if due_date else None, "dueTimeMin": due_min if due_date else None,
             "planDate": plan_date.isoformat() if plan_date else None,
             "planStartMin": plan_min if plan_date else None, "durationMin": duration_min if plan_date else None,
             "priority": priority,
         }
+        if activity is not SAME:
+            fields["activity"] = activity
+        for key, value in (("notes", notes), ("locality", locality)):
+            if value is not SAME or existing is None:
+                fields[key] = None if value is SAME else (value or "").strip() or None
+        if role is not SAME or existing is None:
+            fields["roleUid"] = None if role is SAME else self.resolve("role", role)
+        if tags is not SAME or existing is None:
+            fields["tags"] = [] if tags is SAME else self._tags(tags)
         if uid is None:
             uid = new_uid()
             fields.update(kind=ACTIVITY, status=TODO, mode=None, zoneId=self.zone, needsReview=False,
@@ -949,44 +1002,55 @@ class Work:
         return {d for d in days if d is not None}
 
     @atomic
-    def save_absence(self, uid, first, last=None, *, company=None, absence_kind=ABSENCE, notes="", start_min=None,
-                     end_min=None):
+    def save_absence(self, uid, first=SAME, last=None, *, company=SAME, absence_kind=SAME, notes=SAME,
+                     start_min=None, end_min=None):
         """
         Creates ([uid] None) or changes an absence from [first] to [last] (dates; default the same day);
         returns its uid. company None = every company. With start_min and end_min one segment a day;
         without, one per working window of each working day (days without schedule and days off
-        skipped). Changing it replaces its segments.
+        skipped; without any schedule, the whole day). Changing it: what is left out stays as it is, new days
+        or times replace its segments.
         """
-        last = last or first
-        if absence_kind not in ABSENCE_KINDS:
+        existing = self._live(uid) if uid else None
+        if existing is not None and existing.get("kind") != ABSENCE:
+            raise WorkError("illegal", "save_absence")
+        if absence_kind is not SAME and absence_kind not in ABSENCE_KINDS:
             raise WorkError("illegal", absence_kind)
+        spans = None
+        if first is not SAME or existing is None:
+            spans = self._absence_spans(first, last or first, start_min, end_min)
+        now = self.clock()
+        fields = {}
+        if company is not SAME or existing is None:
+            fields["companyUid"] = None if company is SAME else self.resolve("company", company)
+        if absence_kind is not SAME or existing is None:
+            fields["absenceKind"] = ABSENCE if absence_kind is SAME else absence_kind
+        if notes is not SAME or existing is None:
+            fields["notes"] = None if notes is SAME else notes.strip() or None
+        if uid is None:
+            uid = new_uid()
+            fields.update(kind=ABSENCE, status=CLOSED, mode=None, zoneId=self.zone, needsReview=False, priority=0,
+                          closedUtcMs=now, createdUtcMs=now)
+        elif spans is not None:
+            for s in self.segments(uid):
+                self.store.delete("segment", s["uid"], now)
+        self._touch(uid, fields)
+        for start, end in spans or ():
+            self._segment(uid, ABSENCE, start, end, source=MANUAL)
+        return uid
+
+    def _absence_spans(self, first, last, start_min, end_min):
         if (start_min is None) != (end_min is None):
             raise WorkError("invalid_time")
         if start_min is not None and not 0 <= start_min < end_min <= 1440:
             raise WorkError("invalid_range")
         if last < first:
             raise WorkError("invalid_range")
-        existing = self._live(uid) if uid else None
-        if existing is not None and existing.get("kind") != ABSENCE:
-            raise WorkError("illegal", "save_absence")
         spans = model.absence_segments(first, last, self.tz, self._windows("workSchedule"),
                                        self._windows("lunchBreak"), self._days_off(), start_min, end_min)
         if not spans:
             raise WorkError("no_working_days")
-        now = self.clock()
-        fields = {"companyUid": self.resolve("company", company), "absenceKind": absence_kind,
-                  "notes": notes.strip() or None}
-        if uid is None:
-            uid = new_uid()
-            fields.update(kind=ABSENCE, status=CLOSED, mode=None, zoneId=self.zone, needsReview=False, priority=0,
-                          closedUtcMs=now, createdUtcMs=now)
-        else:
-            for s in self.segments(uid):
-                self.store.delete("segment", s["uid"], now)
-        self._touch(uid, fields)
-        for start, end in spans:
-            self._segment(uid, ABSENCE, start, end, source=MANUAL)
-        return uid
+        return spans
 
     def add_absence(self, first, last=None, **kw):
         return self.save_absence(None, first, last, **kw)
@@ -1037,11 +1101,17 @@ class Work:
             raise WorkError("illegal", f"{kind} segment in {e.get('kind')}")
 
     @atomic
-    def edit_segment(self, seg_uid, start_ms, end_ms, kind):
+    def edit_segment(self, seg_uid, start_ms=SAME, end_ms=SAME, kind=SAME):
+        """Changes the times or the kind given; what is left out, or is as it was, stays as it is now."""
         self._editable()
         seg = self.store.get("segment", seg_uid)
         if seg is None:
             raise WorkError("not_found", seg_uid)
+        start_ms = seg["startUtcMs"] if start_ms is SAME else start_ms
+        end_ms = seg.get("endUtcMs") if end_ms is SAME else end_ms
+        kind = seg.get("kind") if kind is SAME else kind
+        if (start_ms, end_ms, kind) == (seg["startUtcMs"], seg.get("endUtcMs"), seg.get("kind")):
+            return
         e = self._live(seg["entryUid"])
         planned = model.is_planned(seg)
         if (seg.get("endUtcMs") is None) != (end_ms is None) or (end_ms is None and kind != seg.get("kind")):
@@ -1060,6 +1130,9 @@ class Work:
         e = self._live(entry_uid)
         if planned and (e.get("status") != TODO or e.get("kind") == ABSENCE):
             raise WorkError("illegal", "planned segment")
+        if not planned and e.get("status") == TODO:
+            # it has a plan only: starting it, or ticking it off, comes first
+            raise WorkError("illegal", "segment of a TODO")
         self._kind_fits(e, kind, planned)
         self._check_times(e, None, start_ms, end_ms, planned)
         self._segment(entry_uid, kind, start_ms, end_ms, source=MANUAL, planned=planned)

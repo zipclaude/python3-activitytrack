@@ -200,6 +200,8 @@ class UpgradeRequiredTest(unittest.TestCase):
 
 
 class _Session:
+    account = None
+
     def __init__(self, store, http):
         self.store, self._http = store, http
 

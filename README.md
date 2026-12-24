@@ -17,6 +17,7 @@ One application, whatever the interface: they share the data folder
 |---|---|
 | `store` | the local copy (SQLite): records as the server sent them, the local changes field by field |
 | `sync`, `net`, `wire` | the sync as a paired device (server `docs/SYNC.md`), HTTPS with the server's key pinned |
+| `reconcile` | the activity two devices changed at once, put right when the server refuses what results |
 | `pairing`, `session`, `vault`, `paths` | the pairing link, who the PC is paired with, the token in the system's keyring, the data folder |
 | `policy` | the user's policy, the keys the PC uses |
 | `model`, `work` | the activity model 1.0 (to-do, running, closed, absence): the displayed state, the plan, the rounding of instants, and the commands (start, switch, resume, stop, tick, reopen, delete, absences), as the app's (`docs/ACTIVITY-MODEL.md`) |
@@ -31,6 +32,10 @@ What a command moved without being asked (an end moved back, a planned return tr
 collected by `Work.take_notices()`, which returns the messages and forgets them: the interface calls it after a
 command. What the sync did not apply (an edit dropped after the realignment) is in `Store.notices()`, kept
 until the interface calls `Store.dismiss_notices()` and in any case 7 days; `texts.sync_notices()` gives the words.
+
+A command changes only what it is given: `save_todo`, `save_absence`, `edit_segment` and `edit` leave a detail that is
+not passed as it is, and a form passes only what the user changed since it opened (`StartRequest.shown` for a start
+from a to-do). Otherwise what another device did meanwhile would be overwritten.
 
 No graphical toolkit: it runs on a server without a display too.
 

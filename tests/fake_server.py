@@ -25,6 +25,8 @@ class FakeServer:
         self.requests = []
         # the signed update manifest the server relays in sync/head (absent: an older server)
         self.update = ...
+        # judge the activities a push leaves (SYNC.md §1.1), as the real server
+        self.rules = False
 
     def put(self, type_, uid, fields, at=0, central=False):
         """A change made on the server (the web, another phone)."""
@@ -59,9 +61,12 @@ class FakeServer:
             return self._ok(head)
         if u.path == "sync/pull":
             q = parse_qs(u.query)
+            if int(q["cursor"][0]) > self.rev:
+                # restored from a backup
+                return Reply(409, json.dumps({"error": "cursor_ahead", "rev": self.rev}))
             return self._ok(self._pull(int(q["cursor"][0]), int(q["limit"][0])))
         if u.path == "sync/push":
-            return self._ok(self._push(json.loads(body)))
+            return self._ok(self._judged(json.loads(body)) if self.rules else self._push(json.loads(body)))
         return Reply(404, "{}")
 
     def _ok(self, answer):
@@ -80,6 +85,49 @@ class FakeServer:
             "records": [self.wire(x[1]) for _, x in batch if x[0] == "r"],
             "gone": [{"type": x[1], "uid": x[2]} for _, x in batch if x[0] == "g"],
         }
+
+    def broken(self, uid):
+        """The rule the activity breaks, or None."""
+        e = self.records.get(("entry", uid))
+        if e is None or e["deleted"]:
+            return None
+        f = e["fields"]
+        segs = [r["fields"] for (t, _u), r in self.records.items()
+                if t == "segment" and not r["deleted"] and r["fields"].get("entryUid") == uid]
+        opened = [s["kind"] for s in segs if s.get("endUtcMs") is None and not s.get("planned")]
+        if f["status"] != "TODO" and any(s.get("planned") for s in segs):
+            return "planned_not_todo"
+        if len(opened) > 1:
+            return "open_segments"
+        if f["status"] == "CLOSED" and opened:
+            return "closed_open_segment"
+        if f["status"] == "TODO" and any(not s.get("planned") for s in segs):
+            return "todo_real_segments"
+        return "mode_mismatch" if f.get("mode") != (opened[0] if opened else None) else None
+
+    def _judged(self, body):
+        """The push without the changes of the activities it would leave broken, those refused."""
+        before, rev = json.dumps([[list(k), r] for k, r in self.records.items()]), self.rev
+
+        def activity(c):
+            if c["type"] == "entry":
+                return c["uid"]
+            known = self.records.get(("segment", c["uid"]), {}).get("fields", {})
+            return c.get("fields", {}).get("entryUid") or known.get("entryUid") if c["type"] == "segment" else None
+        owners = [activity(c) for c in body["changes"]]
+        answer = self._push(body)
+        # a segment of an activity this user cannot see is refused too
+        bad = {u: self.broken(u) if ("entry", u) in self.records else "entryUid" for u in set(owners) if u}
+        bad = {u: rule for u, rule in bad.items() if rule}
+        if not bad:
+            return answer
+        self.records = {tuple(k): r for k, r in json.loads(before)}
+        self.rev = rev
+        fine = [c for c, u in zip(body["changes"], owners) if u not in bad]
+        results = iter(self._push({"changes": fine})["results"])
+        return {"serverTime": self.now(), "results": [
+            {"uid": c["uid"], "status": "error", "error": "invalid", "detail": bad[u]} if u in bad else next(results)
+            for c, u in zip(body["changes"], owners)]}
 
     def _push(self, body):
         results = []

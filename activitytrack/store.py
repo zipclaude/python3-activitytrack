@@ -6,9 +6,13 @@ The local copy (docs/DESIGN.md §5.1), SQLite:
 - `record`: every record as the server last sent it (the shadow);
 - `pending`: the local changes not yet pushed, field by field with the
   time of each change; one row per record, in the order of its first change
-  (parents before children, as the phone's sync_change);
-- `sync_error`: changes the server refused, shown under "Non sincronizzati";
-- `state`: cursor, clock offset, last sync.
+  (parents before children, as the phone's sync_change); a field written with the value it has is no
+  change;
+- `pushing`: the records of the push whose answer has not come: the server may have them;
+- `sync_error`: changes the server refused, shown under "Non sincronizzati", and its records that could
+  not be kept here;
+- `state`: cursor, clock offset, last sync, "pairing" (new at each pairing: a sync of the one before stops
+  writing), "restoring" (the server was restored from a backup, see `restored`).
 
 What the interface reads is `record` overlaid with `pending`.
 
@@ -39,6 +43,7 @@ import json
 import sqlite3
 import threading
 import time
+import uuid
 from contextlib import contextmanager
 
 SCHEMA = """
@@ -68,16 +73,28 @@ CREATE TABLE IF NOT EXISTS realign_scratch (
     type TEXT NOT NULL, uid TEXT NOT NULL,
     PRIMARY KEY (type, uid)
 );
+CREATE TABLE IF NOT EXISTS pushing (
+    type TEXT NOT NULL, uid TEXT NOT NULL,
+    PRIMARY KEY (type, uid)
+);
 """
 
 # the data model the store holds: 1 is the activity model (wire schema 3); none before
 MODEL = 1
 # records that hang from an entry, after it in the pending changes
 _ENTRY_CHILDREN = ("segment", "externalRef", "attachment", "expense", "entryMaterial")
+# the master data an activity names: deleted elsewhere, their last fields stay, so that what still refers
+# to one shows its name (`last_known`); the phone archives them
+_NAMED = ("company", "client", "role")
+# parents before children, the order in which a whole copy is logged again (`restored`); the others after
+_ORDER = ("company", "companySite", "client", "clientSite", "contact", "role", "tag", "preset", "material", "place",
+          "entry")
 # an entry's statuses before the activity model, as migration.py maps them
 _LEGACY_STATUS = {"ACTIVE": "RUNNING", "SUSPENDED": "RUNNING", "TO_COMPLETE": "CLOSED"}
 # what the sync leaves to tell the user (texts.NOTICES): a change to a ghost of the realignment, not applied
 EDIT_DROPPED = "edit_dropped"
+# the error of a record of the server that this copy could not keep
+UNREADABLE = "unreadable"
 # how long a notice of the sync is shown when the interface does not dismiss it
 NOTICE_DAYS = 7
 
@@ -232,11 +249,14 @@ class Store:
         db.execute("BEGIN IMMEDIATE")
         try:
             yield db
+            # a commit that fails (a full disk, a locked file) may leave the transaction open: undone as
+            # well, or every later one would nest in it and never be written
+            db.execute("COMMIT")
         except BaseException:
-            db.execute("ROLLBACK")
+            if db.in_transaction:
+                db.execute("ROLLBACK")
             self.rollbacks += 1
             raise
-        db.execute("COMMIT")
 
     def close(self):
         """
@@ -281,6 +301,15 @@ class Store:
         pend = self.db.execute("SELECT * FROM pending WHERE type = ? AND uid = ?", (type_, uid)).fetchone()
         return _merged(type_, uid, rec, pend)
 
+    def last_known(self, type_, uid):
+        """As get(); of a company, client or role deleted elsewhere the fields it had. None when unknown."""
+        found = self.get(type_, uid)
+        if found is None and type_ in _NAMED:
+            rec = self.db.execute("SELECT fields FROM record WHERE type = ? AND uid = ?", (type_, uid)).fetchone()
+            if rec is not None:
+                found = dict(json.loads(rec["fields"]), uid=uid)
+        return found
+
     def all(self, type_):
         """Every live record of [type_], as get()."""
         recs = {r["uid"]: r for r in self.db.execute("SELECT * FROM record WHERE type = ?", (type_,))}
@@ -295,9 +324,14 @@ class Store:
     # local changes
 
     def write(self, type_, uid, fields, now_ms):
-        """Changes [fields] of a record (a new one when unknown), each stamped [now_ms]."""
+        """
+        Changes [fields] of a record (a new one when unknown), each stamped [now_ms]. Those that have that value
+        already are left as they are, with their time: sent again with a newer one they would win over what
+        another device did meanwhile (a RUNNING repeated reopened an activity closed on the phone,
+        activitytrack/activitytrack#199). False: the record is deleted.
+        """
         with self.transaction() as db:
-            rec = db.execute("SELECT deleted FROM record WHERE type = ? AND uid = ?", (type_, uid)).fetchone()
+            rec = db.execute("SELECT deleted, fields FROM record WHERE type = ? AND uid = ?", (type_, uid)).fetchone()
             if rec is not None and rec["deleted"]:
                 return False
             pend = db.execute("SELECT * FROM pending WHERE type = ? AND uid = ?", (type_, uid)).fetchone()
@@ -305,6 +339,11 @@ class Store:
                 return False
             old_fields = json.loads(pend["fields"]) if pend else {}
             old_times = json.loads(pend["times"]) if pend else {}
+            if rec is not None or pend is not None:
+                seen = dict(json.loads(rec["fields"]) if rec is not None else {}, **old_fields)
+                fields = {k: v for k, v in fields.items() if seen.get(k) != v}
+                if not fields:
+                    return True
             old_fields.update(fields)
             old_times.update({k: now_ms for k in fields})
             if pend is None:
@@ -319,12 +358,30 @@ class Store:
                 )
             return True
 
-    def delete(self, type_, uid, now_ms):
-        """Deletes a record; one the server never had just disappears."""
+    def there(self, type_, uid):
+        """The fields as the server last sent them, without the changes not pushed yet; {} when it has none."""
+        row = self.db.execute("SELECT fields FROM record WHERE type = ? AND uid = ? AND deleted = 0",
+                              (type_, uid)).fetchone()
+        return json.loads(row["fields"]) if row is not None else {}
+
+    def renew(self, type_, uid, names, now_ms):
+        """The changes to the fields [names] not pushed yet take [now_ms]: they were refused as older."""
         with self.transaction() as db:
-            known = db.execute("SELECT 1 FROM record WHERE type = ? AND uid = ?", (type_, uid)).fetchone()
+            row = db.execute("SELECT * FROM pending WHERE type = ? AND uid = ? AND op = 'upsert'",
+                             (type_, uid)).fetchone()
+            if row is not None:
+                times = {k: now_ms if k in names else t for k, t in json.loads(row["times"]).items()}
+                db.execute("UPDATE pending SET times = ? WHERE seq = ? AND times <> ?",
+                           (json.dumps(times), row["seq"], json.dumps(times)))
+
+    def delete(self, type_, uid, now_ms):
+        """Deletes a record; one the server cannot have (never pushed, see `sending`) just disappears."""
+        with self.transaction() as db:
+            known = db.execute("SELECT 1 FROM record WHERE type = ? AND uid = ? UNION ALL "
+                               "SELECT 1 FROM pushing WHERE type = ? AND uid = ?", (type_, uid, type_, uid)).fetchone()
             if known is None:
                 db.execute("DELETE FROM pending WHERE type = ? AND uid = ?", (type_, uid))
+                db.execute("DELETE FROM sync_error WHERE type = ? AND uid = ?", (type_, uid))
                 return
             db.execute(
                 "INSERT INTO pending (type, uid, op, time) VALUES (?, ?, 'delete', ?) "
@@ -342,6 +399,15 @@ class Store:
             return self.db.execute("SELECT * FROM pending ORDER BY seq LIMIT ?", (limit,)).fetchall()
         rows = self.db.execute("SELECT * FROM pending ORDER BY seq").fetchall()
         return [r for r in rows if (r["type"], r["uid"]) not in held][:limit]
+
+    def sending(self, rows):
+        """
+        The [rows] of `pending` leave now: the server may have the new ones from this moment, whether its
+        answer comes or not. Deleting one of them before the answer is a delete to push.
+        """
+        with self.transaction() as db:
+            db.executemany("INSERT OR IGNORE INTO pushing (type, uid) VALUES (?, ?)",
+                           [(r["type"], r["uid"]) for r in rows if r["op"] == "upsert"])
 
     def pending_count(self):
         return self.db.execute("SELECT COUNT(*) FROM pending").fetchone()[0]
@@ -518,6 +584,7 @@ class Store:
         """
         type_, uid = row["type"], row["uid"]
         with self.transaction() as db:
+            db.execute("DELETE FROM pushing WHERE type = ? AND uid = ?", (type_, uid))
             if result.get("status") == "error":
                 error = str(result.get("error") or "error")
                 detail = str(result.get("detail") or "")
@@ -530,6 +597,9 @@ class Store:
             record = result.get("record")
             if record:
                 self._put(db, record)
+            elif row["op"] == "delete":
+                # the server does not have it: nor does this copy
+                db.execute("DELETE FROM record WHERE type = ? AND uid = ?", (type_, uid))
             now = db.execute("SELECT * FROM pending WHERE seq = ?", (row["seq"],)).fetchone()
             if now is None:
                 return None
@@ -555,6 +625,8 @@ class Store:
     def pulled(self, record):
         with self.transaction() as db:
             self._put(db, record)
+            db.execute("DELETE FROM sync_error WHERE type = ? AND uid = ? AND error = ?",
+                       (record["type"], record["uid"], UNREADABLE))
             # the server has it: not one to drop at the end of a realignment
             db.execute("DELETE FROM realign_record WHERE type = ? AND uid = ?", (record["type"], record["uid"]))
             db.execute("DELETE FROM realign_scratch WHERE type = ? AND uid = ?", (record["type"], record["uid"]))
@@ -562,12 +634,115 @@ class Store:
                 # a deleted record cannot be changed again (SYNC.md §6)
                 db.execute("DELETE FROM pending WHERE type = ? AND uid = ?", (record["type"], record["uid"]))
 
-    def gone(self, type_, uid):
-        """The record left this user's scope: removed without echoing a delete."""
+    def gone(self, type_, uid, now_ms=None):
+        """
+        The record left this user's scope: removed without echoing a delete, an activity with the changes to
+        what hangs from it. Work done here on an activity assigned to someone else meanwhile, not pushed yet, is
+        kept: a new activity of this user (`_keep_work`). Returns the uid of that one, else None.
+        """
+        now_ms = int(time.time() * 1000) if now_ms is None else now_ms
         with self.transaction() as db:
+            kept = None
+            if type_ == "entry":
+                children = [(t, r["uid"], r) for t in _ENTRY_CHILDREN for r in self.all(t) if r.get("entryUid") == uid]
+                kept = self._keep_work(db, uid, children, now_ms)
+                for t, child, r in children:
+                    if kept or r["_pending"]:
+                        self._forget(db, t, child)
+            self._forget(db, type_, uid)
+            return kept
+
+    @staticmethod
+    def _forget(db, type_, uid):
+        if type_ in _NAMED:
+            # what still refers to it shows its name (`last_known`)
+            db.execute("UPDATE record SET deleted = 1 WHERE type = ? AND uid = ?", (type_, uid))
+        else:
             db.execute("DELETE FROM record WHERE type = ? AND uid = ?", (type_, uid))
-            db.execute("DELETE FROM pending WHERE type = ? AND uid = ?", (type_, uid))
-            db.execute("DELETE FROM sync_error WHERE type = ? AND uid = ?", (type_, uid))
+        for table in ("pending", "pushing", "sync_error"):
+            db.execute(f"DELETE FROM {table} WHERE type = ? AND uid = ?", (type_, uid))
+
+    def _keep_work(self, db, uid, children, now_ms):
+        """
+        When the changes not pushed yet of the activity [uid] hold real segments, the activity and its
+        [children] logged as new records with new uids (not the plan, nor the attachments, whose files are not
+        here). Returns the new uid, else None.
+        """
+        entry = self.get("entry", uid)
+        worked = any(t == "segment" and r["_pending"] and not r.get("planned") for t, _u, r in children)
+        if entry is None or not worked:
+            return None
+        new = str(uuid.uuid4())
+        self.write("entry", new, _bare(entry), now_ms)
+        for t, _child, r in children:
+            if t != "attachment" and not (t == "segment" and r.get("planned")):
+                self.write(t, str(uuid.uuid4()), dict(_bare(r), entryUid=new), now_ms)
+        log.warning("entry %s: assigned to someone else, the work not pushed yet is kept as %s", uid, new)
+        return new
+
+    # the server was restored from a backup (SYNC.md §5, "cursor_ahead")
+
+    def restored(self, now_ms):
+        """
+        The server knows less than this copy: what the copy holds is logged again whole, as changes of now, and
+        the next pull starts from 0. Nothing is deleted for being absent there; a delete not pushed yet stays.
+        """
+        with self.transaction() as db:
+            types = [r[0] for r in db.execute("SELECT type FROM record UNION SELECT type FROM pending")]
+            types.sort(key=lambda t: (_ORDER.index(t) if t in _ORDER else len(_ORDER), t))
+            whole = [(t, r["uid"], _bare(r)) for t in types for r in self.all(t)]
+            deletes = db.execute("SELECT type, uid FROM pending WHERE op = 'delete' ORDER BY seq").fetchall()
+            for table in ("pending", "pushing", "sync_error"):
+                db.execute(f"DELETE FROM {table}")
+            # the names of the master data deleted stay (`last_known`)
+            marks = ",".join("?" * len(_NAMED))
+            db.execute(f"DELETE FROM record WHERE NOT (deleted = 1 AND type IN ({marks}))", _NAMED)
+            db.execute("UPDATE record SET rev = 0")
+            for type_, uid, fields in whole:
+                self.write(type_, uid, fields, now_ms)
+            for d in deletes:
+                db.execute("INSERT INTO pending (type, uid, op, time) VALUES (?, ?, 'delete', ?)",
+                           (d["type"], d["uid"], now_ms))
+            self.set_state("cursor", 0)
+            self.set_state("restoring", True)
+
+    def restoring(self):
+        """After `restored`, until the pull from 0 is over: it comes before any push."""
+        return bool(self.get_state("restoring", False))
+
+    def settled(self):
+        """
+        The pull after `restored` is over: only what differs from the server is left to push, and nothing of the
+        central master data it has, which is not this user's to change.
+        """
+        if not self.restoring():
+            return
+        with self.transaction() as db:
+            rows = db.execute("SELECT p.*, r.fields AS there, r.central FROM pending p JOIN record r "
+                              "ON r.type = p.type AND r.uid = p.uid WHERE p.op = 'upsert'").fetchall()
+            for p in rows:
+                there = json.loads(p["there"])
+                fields = {} if p["central"] else {
+                    k: v for k, v in json.loads(p["fields"]).items() if there.get(k) != v}
+                if fields:
+                    times = json.loads(p["times"])
+                    db.execute("UPDATE pending SET fields = ?, times = ? WHERE seq = ?",
+                               (json.dumps(fields), json.dumps({k: times[k] for k in fields}), p["seq"]))
+                else:
+                    db.execute("DELETE FROM pending WHERE seq = ?", (p["seq"],))
+            self.set_state("restoring", False)
+
+    def forget_revs(self):
+        """The server's revisions start lower than those kept here: the next ones are newer all the same (`_put`)."""
+        with self.transaction() as db:
+            db.execute("UPDATE record SET rev = 0 WHERE rev > 0")
+
+    def unreadable(self, record, error):
+        """A record of the server that cannot be kept: listed among the errors, the sync goes on. Its error text."""
+        type_, uid = str(record.get("type")), str(record.get("uid"))
+        self.db.execute("INSERT OR REPLACE INTO sync_error (type, uid, error, detail) VALUES (?, ?, ?, ?)",
+                        (type_, uid, UNREADABLE, str(error)))
+        return f"{type_} {uid}: {UNREADABLE} ({error})"
 
     def errors(self):
         return self.db.execute("SELECT * FROM sync_error ORDER BY type, uid").fetchall()
@@ -575,6 +750,13 @@ class Store:
     @staticmethod
     def _put(db, r):
         fields = r.get("fields") or {}
+        rev = int(r.get("rev") or 0)
+        old = db.execute("SELECT rev, fields FROM record WHERE type = ? AND uid = ?", (r["type"], r["uid"])).fetchone()
+        if old is not None and old["rev"] > rev:
+            # the answer to a push that comes after another process of this PC pulled a newer one
+            return
+        if old is not None and r.get("deleted") and r["type"] in _NAMED:
+            fields = json.loads(old["fields"])
         key = fields.get("externalKey")
         if r.get("type") == "entry" and isinstance(key, str) and not key.strip():
             # a blank external key is no key, as on the server
@@ -582,7 +764,7 @@ class Store:
         db.execute(
             "INSERT OR REPLACE INTO record (type, uid, rev, deleted, central, fields) VALUES (?, ?, ?, ?, ?, ?)",
             (
-                r["type"], r["uid"], int(r.get("rev") or 0), int(bool(r.get("deleted"))),
+                r["type"], r["uid"], rev, int(bool(r.get("deleted"))),
                 int(bool(r.get("central"))), json.dumps(fields),
             ),
         )
@@ -590,10 +772,15 @@ class Store:
     def reset(self):
         """Forgets everything: a new pairing with another server or user."""
         with self.transaction() as db:
-            for table in ("record", "pending", "sync_error", "state", "realign_record", "realign_scratch"):
+            for table in ("record", "pending", "pushing", "sync_error", "state", "realign_record", "realign_scratch"):
                 db.execute(f"DELETE FROM {table}")
             # what comes next is of the model the library speaks
             self.set_state("model", MODEL)
+
+
+def _bare(record):
+    """The fields of what `get` and `all` give, without the marks they add."""
+    return {k: v for k, v in record.items() if k != "uid" and not k.startswith("_")}
 
 
 def _merged(type_, uid, rec, pend):

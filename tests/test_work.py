@@ -251,7 +251,7 @@ class WorkTest(unittest.TestCase):
                 self.todo(**kw)
             self.assertEqual(err.exception.code, code)
         t = self.todo(plan_date=date(2026, 11, 12), plan_min=600, duration_min=30)
-        self.work.save_todo(t, "Nuovo titolo", due_date=date(2026, 11, 20), priority=5)
+        self.work.save_todo(t, "Nuovo titolo", due_date=date(2026, 11, 20), priority=5, plan_date=None)
         e = self.entry(t)
         self.assertEqual((e["activity"], e["dueDate"], e["priority"], e["planDate"]),
                          ("Nuovo titolo", "2026-11-20", 5, None))
@@ -274,11 +274,16 @@ class WorkTest(unittest.TestCase):
             a(t, self.now + 60 * MIN, self.now + 120 * MIN, ABSENCE, planned=True)
         with self.assertRaises(WorkError):
             a(t, self.now + 60 * MIN, self.now + 120 * MIN, ABSENCE)
+        # a to-do has a plan only (activitytrack/activitytrack#199)
+        with self.assertRaises(WorkError) as err:
+            a(t, self.now - 120 * MIN, self.now - 60 * MIN, WORK)
+        self.assertEqual(err.exception.code, "illegal")
+        self.assertEqual(self.work.real_segments(t), [])
+        done = self.start()
         # a real one may not lie ahead
         with self.assertRaises(WorkError) as err:
-            a(t, self.now + 60 * MIN, self.now + 120 * MIN, WORK)
+            a(done, self.now + 26 * 60 * MIN, self.now + 27 * 60 * MIN, WORK)
         self.assertEqual(err.exception.code, "future_time")
-        done = self.start()
         with self.assertRaises(WorkError):
             a(done, self.now - 20 * MIN, self.now - 10 * MIN, WORK, planned=True)
         # replaced as a whole by save_todo

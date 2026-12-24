@@ -6,6 +6,7 @@ interface and the sync share. Qt-free, so the tests need no display.
 """
 
 import os
+import uuid
 from pathlib import Path
 
 from .net import Http
@@ -41,24 +42,44 @@ class Session:
         return Http(account.server, account.pin, token, allow_http=self.allow_http)
 
     def pair(self, link):
-        """Pairs with [link]'s server; another server or user starts from an empty copy."""
+        """
+        Pairs with [link]'s server. The copy, with the changes not pushed yet, stays for the same server and
+        user, also after an unpair, and at the first pairing (what was typed before it leaves with the first
+        sync); another server or user starts from an empty one.
+        """
         account, token = pair(link, allow_http=self.allow_http)
         old = self.account
         if old is not None:
             self.vault.forget(old.device_id)
-        if old is None or (old.server, old.username) != (account.server, account.username):
-            self.store.reset()
         self.vault.put(account.device_id, token)
-        self.store.set_state("account", account.to_json())
-        self.store.set_state("revoked", False)
-        self.store.set_state("incompatible", None)
+        with self.store.transaction():
+            if not self._same_copy(old, account):
+                self.store.reset()
+            self.store.set_state("account", account.to_json())
+            self._paired_anew()
         return account
 
+    def _same_copy(self, old, account):
+        """Whether the local copy is of [account]'s server and user."""
+        last = [old.server, old.username] if old is not None else self.store.get_state("last_account")
+        if last is None:
+            # never paired: nothing here comes from a server
+            return self.store.cursor == 0 and self.store.db.execute("SELECT 1 FROM record LIMIT 1").fetchone() is None
+        return last == [account.server, account.username]
+
+    def _paired_anew(self):
+        """A sync that is running belongs to the pairing before: it stops writing (sync.SyncSuperseded)."""
+        self.store.set_state("pairing", str(uuid.uuid4()))
+        self.store.set_state("revoked", False)
+        self.store.set_state("incompatible", None)
+
     def unpair(self):
-        """Forgets the server; the local copy stays until another pairing."""
+        """Forgets the server; the local copy stays until the pairing with another server or user."""
         account = self.account
         if account is not None:
             self.vault.forget(account.device_id)
-        self.store.set_state("account", None)
-        self.store.set_state("revoked", False)
-        self.store.set_state("incompatible", None)
+        with self.store.transaction():
+            if account is not None:
+                self.store.set_state("last_account", [account.server, account.username])
+            self.store.set_state("account", None)
+            self._paired_anew()

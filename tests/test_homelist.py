@@ -142,7 +142,7 @@ class HomeTest(unittest.TestCase):
                          ("Rinnovo certificati", "lib", "2026-11-02", 900, "TODO", "ACTIVITY"))
         refs = sorted((r["kind"], r["value"]) for r in self.store.all("externalRef") if r["entryUid"] == uid)
         self.assertEqual(refs, [("TICKET", "INC1"), ("URL", "https://x/1")])
-        self.work.save_todo(uid, "Rinnovo", client="lib", refs="")
+        self.work.save_todo(uid, "Rinnovo", client="lib", refs="", plan_date=None, priority=0)
         t = self.get(uid)
         self.assertEqual((t["activity"], t["planDate"], t["priority"]), ("Rinnovo", None, 0))
         self.assertEqual([r for r in self.store.all("externalRef") if r["entryUid"] == uid], [])

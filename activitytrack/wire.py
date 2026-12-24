@@ -29,6 +29,8 @@ SCHEMA_HEADER = "X-ActivityTrack-Schema"
 APP_TOO_OLD, SERVER_TOO_OLD = "app_too_old", "server_too_old"
 # the server refuses a client of a schema before 3 (ACTIVITY-MODEL.md §6)
 UPGRADE_REQUIRED = "upgrade_required"
+# 409 to a pull whose cursor is beyond the server's revision: the server was restored from a backup
+CURSOR_AHEAD = "cursor_ahead"
 # what a server may answer when it does not accept this client, and says which side must update
 INCOMPATIBLE_CODES = (APP_TOO_OLD, SERVER_TOO_OLD, UPGRADE_REQUIRED)
 

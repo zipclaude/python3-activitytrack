@@ -132,5 +132,6 @@
  "Lingua forzata sull'inglese da una policy con un valore errato": "Forced to English by a policy with an invalid value",
  "stato|Lavoro": "Working",
  "stato|Viaggio": "Travelling",
- "stato|Pausa": "Paused"
+ "stato|Pausa": "Paused",
+ "il token di accesso non si legge dal portachiavi del sistema: sbloccalo; se non basta, associa di nuovo il PC.": "the access token cannot be read from the system keyring: unlock it; if that is not enough, pair the PC again."
 }
